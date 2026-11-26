@@ -1143,7 +1143,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <a href="index.php" class="btn-primary">Iniciar Sesión</a>
         <?php endif; ?>
 
-        <?php if ($paso !== 'exito' && $paso !== 'limite_alcanzado'): ?>
+        <?php if ($paso !== 'exito' && $paso !== 'limite_alcanzado' && $paso !== 'correo_enviado'): ?>
             <a href="index.php" class="back-link">← Volver al inicio de sesión</a>
         <?php endif; ?>
     </div>
