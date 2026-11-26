@@ -317,13 +317,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         // 3. Borrar cursos antiguos
-        $conn->query("DELETE FROM usuario_cursos WHERE usuario_id = $id");
+        if (!$conn->query("DELETE FROM usuario_cursos WHERE usuario_id = $id")) {
+            throw new Exception("Error al limpiar cursos anteriores: " . $conn->error);
+        }
 
         // 4. Insertar cursos nuevos (si hay)
-        if ($ofertas) {
+        $ofertas_unicas = array_values(array_unique(array_filter($ofertas, fn($v) => $v > 0)));
+        if ($ofertas_unicas) {
             $vals = [];
-            foreach ($ofertas as $oid) $vals[] = "($id,$oid)";
-            $conn->query("INSERT INTO usuario_cursos(usuario_id,curso_id) VALUES ".implode(',', $vals));
+            foreach ($ofertas_unicas as $oid) $vals[] = "($id,$oid)";
+            if (!$conn->query("INSERT INTO usuario_cursos(usuario_id,curso_id) VALUES ".implode(',', $vals))) {
+                throw new Exception("Error al asignar paralelos: " . $conn->error);
+            }
         }
         
         $conn->commit();

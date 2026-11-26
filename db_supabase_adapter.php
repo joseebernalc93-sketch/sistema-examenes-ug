@@ -101,17 +101,67 @@ class SupabaseResult {
     }
 }
 
+if (!function_exists('supabaseSafeLastInsertId')) {
+    /**
+     * Obtiene el último ID insertado en PostgreSQL sin abortar nunca una transacción activa.
+     * En PostgreSQL, llamar a lastInsertId() (LASTVAL()) tras un UPDATE/DELETE o tras un INSERT
+     * en tablas sin secuencia (ej. usuario_cursos) lanza SQLSTATE 55000 y aborta toda la transacción.
+     */
+    function supabaseSafeLastInsertId(PDO $pdo, $sql) {
+        if (!is_string($sql) || !preg_match('/^\s*INSERT\s+INTO\s+(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?/i', $sql, $m)) {
+            return 0;
+        }
+        $table = strtolower($m[1]);
+        static $noSeqTables = [
+            'usuario_cursos' => true,
+            'rol_accesos' => true,
+        ];
+        if (isset($noSeqTables[$table])) {
+            return 0;
+        }
+
+        $inTx = $pdo->inTransaction();
+        if ($inTx) {
+            try {
+                $pdo->exec('SAVEPOINT _sp_lastval');
+            } catch (Throwable $e) {
+                return 0;
+            }
+        }
+
+        try {
+            $id = (int)$pdo->lastInsertId();
+            if ($inTx) {
+                $pdo->exec('RELEASE SAVEPOINT _sp_lastval');
+            }
+            return $id;
+        } catch (Throwable $e) {
+            if ($inTx) {
+                try {
+                    $pdo->exec('ROLLBACK TO SAVEPOINT _sp_lastval');
+                    $pdo->exec('RELEASE SAVEPOINT _sp_lastval');
+                } catch (Throwable $ignore) {}
+            }
+            return 0;
+        }
+    }
+}
+
 class SupabaseStmt {
     private $pdo;
     private $stmt;
+    private $sql;
+    private $adapter;
     private $params = [];
     public $insert_id = 0;
     public $affected_rows = 0;
     public $error = '';
 
-    public function __construct(PDO $pdo, PDOStatement $stmt) {
+    public function __construct(PDO $pdo, PDOStatement $stmt, $sql = '', $adapter = null) {
         $this->pdo = $pdo;
         $this->stmt = $stmt;
+        $this->sql = (string)$sql;
+        $this->adapter = $adapter;
     }
 
     public function bind_param($types, &...$args) {
@@ -132,11 +182,10 @@ class SupabaseStmt {
             }
             $success = $this->stmt->execute();
             $this->affected_rows = $this->stmt->rowCount();
-            $this->insert_id = 0;
-            try {
-                $this->insert_id = (int)$this->pdo->lastInsertId();
-            } catch (Throwable $e) {
-                $this->insert_id = 0;
+            $this->insert_id = supabaseSafeLastInsertId($this->pdo, $this->sql);
+            if ($this->adapter) {
+                $this->adapter->affected_rows = $this->affected_rows;
+                $this->adapter->insert_id = $this->insert_id;
             }
             return $success;
         } catch (Throwable $e) {
@@ -253,14 +302,7 @@ class SupabasePdoAdapter {
                 return new SupabaseResult($stmt);
             } else {
                 $this->affected_rows = $this->pdo->exec($translated);
-                $this->insert_id = 0;
-                if (strpos($trimmed, 'INSERT') === 0) {
-                    try {
-                        $this->insert_id = (int)$this->pdo->lastInsertId();
-                    } catch (Throwable $e) {
-                        $this->insert_id = 0;
-                    }
-                }
+                $this->insert_id = supabaseSafeLastInsertId($this->pdo, $translated);
                 return true;
             }
         } catch (Throwable $e) {
@@ -274,7 +316,7 @@ class SupabasePdoAdapter {
         $translated = $this->translate_query($sql);
         try {
             $stmt = $this->pdo->prepare($translated);
-            return new SupabaseStmt($this->pdo, $stmt);
+            return new SupabaseStmt($this->pdo, $stmt, $translated, $this);
         } catch (Throwable $e) {
             $this->error = $e->getMessage();
             error_log("PG PREPARE ERROR: {$this->error} | SQL: {$translated}");
