@@ -7,7 +7,8 @@ require_once __DIR__ . "/mailer.php";
 // HELPERS DE SEGURIDAD Y CONFIGURACIÓN
 // ======================================================
 const RESET_TOKEN_MINUTES = 10;
-const RESET_COOLDOWN_SECONDS = 45;
+const RESET_COOLDOWN_MINUTES = 10;
+const RESET_MAX_PER_24H = 3;
 const RESET_CSRF_SECRET = 'UG_CSRF_RESET_KEY_2026_EXAMENES_SEGURIDAD';
 
 function generarCsrfReset() {
@@ -31,7 +32,40 @@ function verificarCsrfReset($token) {
     return hash_equals($expected, $sig);
 }
 
-$csrfTokenActual = generarCsrfReset();
+function firmarEstadoEnvio($tokenId, $usuarioId) {
+    $payload = ((int)$tokenId) . '|' . ((int)$usuarioId);
+    $sig = hash_hmac('sha256', 'rid|' . $payload, RESET_CSRF_SECRET);
+    return rtrim(strtr(base64_encode($payload . '|' . $sig), '+/', '-_'), '=');
+}
+
+function verificarEstadoEnvio($rid) {
+    $b64 = strtr((string)$rid, '-_', '+/');
+    $pad = strlen($b64) % 4;
+    if ($pad > 0) $b64 .= str_repeat('=', 4 - $pad);
+    $decoded = base64_decode($b64, true);
+    if (!$decoded) return null;
+    $parts = explode('|', $decoded);
+    if (count($parts) !== 3) return null;
+    list($tid, $uid, $sig) = $parts;
+    if (!ctype_digit($tid) || !ctype_digit($uid)) return null;
+    $expected = hash_hmac('sha256', 'rid|' . $tid . '|' . $uid, RESET_CSRF_SECRET);
+    if (!hash_equals($expected, $sig)) return null;
+    return ['token_id' => (int)$tid, 'usuario_id' => (int)$uid];
+}
+
+function esVerdaderoPg($val) {
+    return ($val === true || $val === 1 || $val === '1' || $val === 't' || $val === 'true');
+}
+
+function formatearTiempoEspera24h($segundos) {
+    $segundos = max(0, (int)$segundos);
+    $horas = intdiv($segundos, 3600);
+    $mins = intdiv($segundos % 3600, 60);
+    if ($horas > 0) {
+        return "{$horas} h {$mins} min";
+    }
+    return max(1, $mins) . " min";
+}
 
 function obtenerBaseUrlUG() {
     $envUrl = trim(obtenerEnvCorreo('APP_URL', ''));
@@ -48,7 +82,6 @@ function obtenerBaseUrlUG() {
     $host = $_SERVER['HTTP_X_FORWARDED_HOST'] ?? ($_SERVER['HTTP_HOST'] ?? 'sistema-examenes-ug.vercel.app');
     $host = preg_replace('/[^a-zA-Z0-9\.\-:\[\]]/', '', $host);
 
-    // En despliegues en subcarpeta local (ej. /Tesis/recuperar.php), conservar la ruta base
     $scriptDir = dirname($_SERVER['SCRIPT_NAME'] ?? '/recuperar.php');
     $scriptDir = str_replace('\\', '/', $scriptDir);
     if ($scriptDir === '/' || $scriptDir === '.' || $scriptDir === '/api') {
@@ -72,11 +105,6 @@ function obtenerIpCliente() {
  * - Al menos 1 minúscula (a-z)
  * - Al menos 1 número (0-9)
  * - Al menos 1 símbolo (carácter no alfanumérico)
- *
- * Niveles:
- * - 'insegura' (rojo): NO cumple los 5 requisitos obligatorios -> BLOQUEADA
- * - 'media'    (amarillo): cumple los 5 requisitos obligatorios -> PERMITIDA
- * - 'segura'   (verde): cumple los 5 requisitos + mayor longitud/entropía -> PERMITIDA
  */
 function evaluarSeguridadPassword($password) {
     $len = function_exists('mb_strlen') ? mb_strlen($password, 'UTF-8') : strlen($password);
@@ -131,6 +159,63 @@ function registrarAuditoriaReset($conn, $usuario, $accion, $detalles) {
     }
 }
 
+/**
+ * Consulta los límites por usuario:
+ * - Cooldown de 10 minutos entre solicitudes de envío de correo.
+ * - Máximo 3 solicitudes generadas en las últimas 24 horas.
+ */
+function obtenerEstadoLimitesReset($conn, $usuarioId) {
+    $estado = [
+        'intentos_24h' => 0,
+        'restantes_24h' => RESET_MAX_PER_24H,
+        'limite_24h_alcanzado' => false,
+        'en_cooldown' => false,
+        'segundos_cooldown' => 0,
+        'segundos_desbloqueo_24h' => 0,
+    ];
+
+    $stmt = $conn->prepare(
+        "SELECT COUNT(*) AS intentos_24h,
+                MIN(created_at) AS primer_intento_24h,
+                MAX(created_at) AS ultimo_intento,
+                NOW() AS db_now
+         FROM password_reset_tokens
+         WHERE usuario_id = ?
+           AND created_at > (NOW() - INTERVAL 24 HOUR)"
+    );
+    if (!$stmt) return $estado;
+
+    $uid = (int)$usuarioId;
+    $stmt->bind_param("i", $uid);
+    $stmt->execute();
+    $res = $stmt->get_result();
+    $row = ($res && $res->num_rows > 0) ? $res->fetch_assoc() : null;
+    $stmt->close();
+
+    if (!$row) return $estado;
+
+    $intentos = (int)($row['intentos_24h'] ?? 0);
+    $dbNowTs = !empty($row['db_now']) ? strtotime($row['db_now']) : time();
+
+    $estado['intentos_24h'] = $intentos;
+    $estado['restantes_24h'] = max(0, RESET_MAX_PER_24H - $intentos);
+    $estado['limite_24h_alcanzado'] = ($intentos >= RESET_MAX_PER_24H);
+
+    if (!empty($row['primer_intento_24h'])) {
+        $primerTs = strtotime($row['primer_intento_24h']);
+        $estado['segundos_desbloqueo_24h'] = max(0, ($primerTs + 86400) - $dbNowTs);
+    }
+
+    if (!empty($row['ultimo_intento'])) {
+        $ultimoTs = strtotime($row['ultimo_intento']);
+        $segCooldown = max(0, ($ultimoTs + (RESET_COOLDOWN_MINUTES * 60)) - $dbNowTs);
+        $estado['segundos_cooldown'] = $segCooldown;
+        $estado['en_cooldown'] = ($segCooldown > 0);
+    }
+
+    return $estado;
+}
+
 // Garantizar tabla en desarrollo local MySQL (en Supabase ya existe con RLS)
 if (isset($es_supabase) && !$es_supabase) {
     @$conn->query("CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -141,9 +226,14 @@ if (isset($es_supabase) && !$es_supabase) {
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         expires_at DATETIME NOT NULL,
         used_at DATETIME NULL DEFAULT NULL,
+        completado TINYINT(1) NOT NULL DEFAULT 0,
         ip_solicitud VARCHAR(64) NULL,
         INDEX idx_prt_usuario_created (usuario_id, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $chkComp = @$conn->query("SHOW COLUMNS FROM password_reset_tokens LIKE 'completado'");
+    if (!$chkComp || $chkComp->num_rows == 0) {
+        @$conn->query("ALTER TABLE password_reset_tokens ADD COLUMN completado TINYINT(1) NOT NULL DEFAULT 0");
+    }
 }
 
 function buscarTokenRecuperacion($conn, $rawToken) {
@@ -152,7 +242,7 @@ function buscarTokenRecuperacion($conn, $rawToken) {
     }
     $tokenHash = hash('sha256', $rawToken);
     $stmt = $conn->prepare(
-        "SELECT t.id AS token_id, t.usuario_id, t.email_enviado, t.used_at, t.expires_at,
+        "SELECT t.id AS token_id, t.usuario_id, t.email_enviado, t.used_at, t.completado, t.expires_at,
                 CASE WHEN t.expires_at <= NOW() THEN 1 ELSE 0 END AS esta_expirado,
                 NOW() AS db_now,
                 u.nombres, u.cedula, u.email, u.rol, u.estado
@@ -174,7 +264,8 @@ function buscarTokenRecuperacion($conn, $rawToken) {
         return ['estado' => 'invalido', 'row' => null, 'segundos_restantes' => 0];
     }
     if (!empty($row['used_at'])) {
-        return ['estado' => 'usado', 'row' => $row, 'segundos_restantes' => 0];
+        $estadoUsado = esVerdaderoPg($row['completado'] ?? false) ? 'completado' : 'usado';
+        return ['estado' => $estadoUsado, 'row' => $row, 'segundos_restantes' => 0];
     }
     if ((int)$row['esta_expirado'] === 1) {
         return ['estado' => 'expirado', 'row' => $row, 'segundos_restantes' => 0];
@@ -190,31 +281,98 @@ function buscarTokenRecuperacion($conn, $rawToken) {
 // ======================================================
 // CONTROLADOR DE ESTADOS
 // ======================================================
-$paso = 'cedula'; // cedula | confirmar_envio | correo_enviado | restablecer | token_invalido | exito
+$csrfTokenActual = generarCsrfReset();
+$paso = 'cedula'; // cedula | confirmar_envio | correo_enviado | restablecer | token_invalido | limite_alcanzado | exito
 $error = '';
-$info = '';
 $usuarioEncontrado = null;
 $tokenActual = '';
 $tokenMotivoInvalido = '';
 $segundosRestantes = 0;
+$limitesUsuario = [
+    'intentos_24h' => 0,
+    'restantes_24h' => RESET_MAX_PER_24H,
+    'limite_24h_alcanzado' => false,
+    'en_cooldown' => false,
+    'segundos_cooldown' => 0,
+    'segundos_desbloqueo_24h' => 0,
+];
 
-// 1) Acceso por enlace enviado al correo: recuperar.php?token=...
-if (isset($_GET['token']) && $_SERVER['REQUEST_METHOD'] === 'GET') {
-    $tokenActual = trim((string)$_GET['token']);
-    $verif = buscarTokenRecuperacion($conn, $tokenActual);
+// 1) Vistas GET (PRG seguro: recargar NUNCA reenvía correos)
+if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    if (isset($_GET['exito']) && $_GET['exito'] === '1') {
+        $paso = 'exito';
+    } elseif (isset($_GET['enviado']) && $_GET['enviado'] === '1' && !empty($_GET['rid'])) {
+        $estadoRid = verificarEstadoEnvio($_GET['rid']);
+        if ($estadoRid) {
+            $stmtR = $conn->prepare(
+                "SELECT t.id AS token_id, t.usuario_id, t.email_enviado, t.used_at, t.completado, t.expires_at,
+                        CASE WHEN t.expires_at <= NOW() THEN 1 ELSE 0 END AS esta_expirado,
+                        NOW() AS db_now,
+                        u.nombres, u.cedula, u.email
+                 FROM password_reset_tokens t
+                 INNER JOIN usuarios u ON u.id = t.usuario_id
+                 WHERE t.id = ? AND t.usuario_id = ?
+                 LIMIT 1"
+            );
+            if ($stmtR) {
+                $tid = (int)$estadoRid['token_id'];
+                $uid = (int)$estadoRid['usuario_id'];
+                $stmtR->bind_param("ii", $tid, $uid);
+                $stmtR->execute();
+                $resR = $stmtR->get_result();
+                $rowR = ($resR && $resR->num_rows === 1) ? $resR->fetch_assoc() : null;
+                $stmtR->close();
 
-    if ($verif['estado'] === 'valido') {
-        $paso = 'restablecer';
-        $usuarioEncontrado = $verif['row'];
-        $segundosRestantes = $verif['segundos_restantes'];
-    } else {
-        $paso = 'token_invalido';
-        if ($verif['estado'] === 'usado') {
-            $tokenMotivoInvalido = 'Este enlace de recuperación ya fue utilizado y dejó de estar activo por seguridad.';
-        } elseif ($verif['estado'] === 'expirado') {
-            $tokenMotivoInvalido = 'Este enlace de recuperación ha caducado (superó el límite de 10 minutos). Por favor solicita uno nuevo.';
+                if ($rowR) {
+                    $usuarioEncontrado = $rowR;
+                    $limitesUsuario = obtenerEstadoLimitesReset($conn, $uid);
+
+                    if (esVerdaderoPg($rowR['completado'] ?? false)) {
+                        // El usuario ya cambió la contraseña y recargó esta pestaña
+                        $paso = 'exito';
+                    } elseif (empty($rowR['used_at']) && (int)$rowR['esta_expirado'] === 0) {
+                        // Sigue vigente el enlace enviado: mostrar estado sin reenviar correo
+                        $segundosRestantes = max(0, strtotime($rowR['expires_at']) - strtotime($rowR['db_now']));
+                        $paso = 'correo_enviado';
+                    } else {
+                        // El enlace ya expiró o fue reemplazado
+                        if ($limitesUsuario['limite_24h_alcanzado']) {
+                            $paso = 'limite_alcanzado';
+                        } else {
+                            $paso = 'token_invalido';
+                            $tokenMotivoInvalido = 'El enlace enviado anteriormente ha caducado (límite de 10 minutos). Puedes solicitar uno nuevo.';
+                        }
+                    }
+                }
+            }
+        }
+    } elseif (isset($_GET['token'])) {
+        $tokenActual = trim((string)$_GET['token']);
+        $verif = buscarTokenRecuperacion($conn, $tokenActual);
+
+        if ($verif['estado'] === 'valido') {
+            $paso = 'restablecer';
+            $usuarioEncontrado = $verif['row'];
+            $segundosRestantes = $verif['segundos_restantes'];
         } else {
-            $tokenMotivoInvalido = 'El enlace de recuperación no es válido o ha sido alterado.';
+            if (!empty($verif['row']['usuario_id'])) {
+                $usuarioEncontrado = $verif['row'];
+                $limitesUsuario = obtenerEstadoLimitesReset($conn, (int)$verif['row']['usuario_id']);
+            }
+            if ($verif['estado'] === 'completado') {
+                $paso = 'exito';
+            } elseif ($limitesUsuario['limite_24h_alcanzado']) {
+                $paso = 'limite_alcanzado';
+            } else {
+                $paso = 'token_invalido';
+                if ($verif['estado'] === 'usado') {
+                    $tokenMotivoInvalido = 'Este enlace de recuperación ya fue utilizado o reemplazado y dejó de estar activo por seguridad.';
+                } elseif ($verif['estado'] === 'expirado') {
+                    $tokenMotivoInvalido = 'Este enlace de recuperación ha caducado (superó el límite de 10 minutos). Por favor solicita uno nuevo.';
+                } else {
+                    $tokenMotivoInvalido = 'El enlace de recuperación no es válido o ha sido alterado.';
+                }
+            }
         }
     }
 }
@@ -225,7 +383,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!verificarCsrfReset($csrfPost)) {
         $error = 'Sesión de formulario expirada. Recarga la página e intenta nuevamente.';
     } elseif (isset($_POST['verificar_cedula'])) {
-        // Paso 1: Validar cédula y mostrar el correo vinculado para confirmar el envío
+        // Paso 1: Validar cédula y revisar límites (3 en 24h y cooldown de 10 min)
         $cedula = trim((string)($_POST['cedula'] ?? ''));
 
         if ($cedula === '') {
@@ -244,7 +402,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $error = 'Esta cuenta no tiene un correo electrónico vinculado. Comunícate con el administrador.';
                 } else {
                     $usuarioEncontrado = $u;
-                    $paso = 'confirmar_envio';
+                    $limitesUsuario = obtenerEstadoLimitesReset($conn, (int)$u['id']);
+                    if ($limitesUsuario['limite_24h_alcanzado']) {
+                        $paso = 'limite_alcanzado';
+                    } else {
+                        $paso = 'confirmar_envio';
+                    }
                 }
             } else {
                 $error = 'No existe ningún usuario registrado con esa cédula.';
@@ -252,7 +415,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($stmt) $stmt->close();
         }
     } elseif (isset($_POST['enviar_enlace'])) {
-        // Paso 2: Generar token de un solo uso (10 min) y enviar correo HTML con logo UG
+        // Paso 2: Validar límites (máx 3 en 24h + espera de 10 min), generar token y redirigir (PRG)
         $cedula = trim((string)($_POST['cedula'] ?? ''));
         $stmt = $conn->prepare("SELECT id, nombres, cedula, email, rol, estado FROM usuarios WHERE cedula = ? LIMIT 1");
         $stmt->bind_param("s", $cedula);
@@ -268,29 +431,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $usuarioEncontrado = $u;
             $uid = (int)$u['id'];
             $emailDestino = trim((string)$u['email']);
+            $limitesUsuario = obtenerEstadoLimitesReset($conn, $uid);
 
-            // Control de cooldown (evita spam de correos en clics repetidos)
-            $enCooldown = false;
-            $stmtCd = $conn->prepare(
-                "SELECT id FROM password_reset_tokens
-                 WHERE usuario_id = ?
-                   AND used_at IS NULL
-                   AND created_at > (NOW() - INTERVAL 45 SECOND)
-                 LIMIT 1"
-            );
-            if ($stmtCd) {
-                $stmtCd->bind_param("i", $uid);
-                $stmtCd->execute();
-                $resCd = $stmtCd->get_result();
-                if ($resCd && $resCd->num_rows > 0) {
-                    $enCooldown = true;
-                }
-                $stmtCd->close();
-            }
-
-            if ($enCooldown) {
+            if ($limitesUsuario['limite_24h_alcanzado']) {
+                $paso = 'limite_alcanzado';
+            } elseif ($limitesUsuario['en_cooldown']) {
                 $paso = 'confirmar_envio';
-                $error = 'Ya se envió un enlace hace unos segundos. Revisa tu bandeja de entrada o espera 45 segundos para solicitar otro.';
+                $minsRest = ceil($limitesUsuario['segundos_cooldown'] / 60);
+                $error = "Ya generaste un enlace recientemente. Solo puedes solicitar otro correo de recuperación después de 10 minutos (espera aprox. {$minsRest} min).";
             } else {
                 // Invalidar tokens anteriores no usados del mismo usuario
                 $stmtInv = $conn->prepare("UPDATE password_reset_tokens SET used_at = NOW() WHERE usuario_id = ? AND used_at IS NULL");
@@ -309,13 +457,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      VALUES (?, ?, ?, NOW() + INTERVAL 10 MINUTE, ?)"
                 );
                 $insertOk = false;
+                $nuevoTokenId = 0;
                 if ($stmtIns) {
                     $stmtIns->bind_param("isss", $uid, $tokenHash, $emailDestino, $ipCliente);
                     $insertOk = $stmtIns->execute();
+                    $nuevoTokenId = (int)$stmtIns->insert_id;
                     $stmtIns->close();
                 }
 
-                if (!$insertOk) {
+                if ($insertOk && $nuevoTokenId <= 0) {
+                    $stmtGetId = $conn->prepare("SELECT id FROM password_reset_tokens WHERE token_hash = ? LIMIT 1");
+                    if ($stmtGetId) {
+                        $stmtGetId->bind_param("s", $tokenHash);
+                        $stmtGetId->execute();
+                        $resId = $stmtGetId->get_result();
+                        if ($resId && $resId->num_rows === 1) {
+                            $nuevoTokenId = (int)$resId->fetch_assoc()['id'];
+                        }
+                        $stmtGetId->close();
+                    }
+                }
+
+                if (!$insertOk || $nuevoTokenId <= 0) {
                     $paso = 'confirmar_envio';
                     $error = 'No se pudo generar el enlace de recuperación. Intenta nuevamente.';
                 } else {
@@ -329,15 +492,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     );
 
                     if ($envio['ok']) {
-                        registrarAuditoriaReset($conn, $u, 'SOLICITUD_RECUPERACION_PASSWORD', "Enlace de recuperación enviado a {$emailDestino} (vigencia 10 min)");
-                        $paso = 'correo_enviado';
+                        $intentoNum = $limitesUsuario['intentos_24h'] + 1;
+                        registrarAuditoriaReset($conn, $u, 'SOLICITUD_RECUPERACION_PASSWORD', "Enlace de recuperación enviado a {$emailDestino} (intento {$intentoNum}/3 en 24h, vigencia 10 min)");
+
+                        // Patrón PRG (Post/Redirect/Get): recargar la página JAMÁS reenvía el correo
+                        $rid = firmarEstadoEnvio($nuevoTokenId, $uid);
+                        header("Location: recuperar.php?enviado=1&rid=" . urlencode($rid), true, 303);
+                        exit;
                     } else {
-                        // Invalidar token recién creado si el correo no salió
-                        $stmtRollback = $conn->prepare("UPDATE password_reset_tokens SET used_at = NOW() WHERE token_hash = ?");
-                        if ($stmtRollback) {
-                            $stmtRollback->bind_param("s", $tokenHash);
-                            $stmtRollback->execute();
-                            $stmtRollback->close();
+                        // Si falló SMTP, borrar el registro para no descontar un intento del día ni activar cooldown
+                        $stmtDel = $conn->prepare("DELETE FROM password_reset_tokens WHERE id = ?");
+                        if ($stmtDel) {
+                            $stmtDel->bind_param("i", $nuevoTokenId);
+                            $stmtDel->execute();
+                            $stmtDel->close();
                         }
                         $paso = 'confirmar_envio';
                         $error = $envio['error'];
@@ -346,20 +514,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
     } elseif (isset($_POST['actualizar_password'])) {
-        // Paso 3: Validar token + validar fortaleza (mínimo media/segura) + actualizar y matar enlace
+        // Paso 3: Validar token + fortaleza + actualizar y marcar completado = TRUE + PRG
         $tokenActual = trim((string)($_POST['token'] ?? ''));
         $nuevaPassword = (string)($_POST['nueva_password'] ?? '');
         $confirmarPassword = (string)($_POST['confirmar_password'] ?? '');
 
         $verif = buscarTokenRecuperacion($conn, $tokenActual);
         if ($verif['estado'] !== 'valido') {
-            $paso = 'token_invalido';
-            if ($verif['estado'] === 'usado') {
-                $tokenMotivoInvalido = 'Este enlace de recuperación ya fue utilizado y fue desactivado.';
-            } elseif ($verif['estado'] === 'expirado') {
-                $tokenMotivoInvalido = 'Este enlace de recuperación ha caducado (límite de 10 minutos). Solicita uno nuevo.';
+            if (!empty($verif['row']['usuario_id'])) {
+                $usuarioEncontrado = $verif['row'];
+                $limitesUsuario = obtenerEstadoLimitesReset($conn, (int)$verif['row']['usuario_id']);
+            }
+            if ($verif['estado'] === 'completado') {
+                header("Location: recuperar.php?exito=1", true, 303);
+                exit;
+            } elseif ($limitesUsuario['limite_24h_alcanzado']) {
+                $paso = 'limite_alcanzado';
             } else {
-                $tokenMotivoInvalido = 'El enlace de recuperación no es válido.';
+                $paso = 'token_invalido';
+                if ($verif['estado'] === 'usado') {
+                    $tokenMotivoInvalido = 'Este enlace de recuperación ya fue utilizado y fue desactivado.';
+                } elseif ($verif['estado'] === 'expirado') {
+                    $tokenMotivoInvalido = 'Este enlace de recuperación ha caducado (límite de 10 minutos). Solicita uno nuevo.';
+                } else {
+                    $tokenMotivoInvalido = 'El enlace de recuperación no es válido.';
+                }
             }
         } else {
             $usuarioEncontrado = $verif['row'];
@@ -380,10 +559,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 try {
                     $conn->begin_transaction();
 
-                    // Consumo atómico del token (evita uso duplicado o caducado al vuelo)
+                    // Consumo atómico del token + marca completado = TRUE
                     $stmtUse = $conn->prepare(
                         "UPDATE password_reset_tokens
-                         SET used_at = NOW()
+                         SET used_at = NOW(), completado = TRUE
                          WHERE id = ? AND used_at IS NULL AND expires_at > NOW()"
                     );
                     $stmtUse->bind_param("i", $tokenId);
@@ -393,10 +572,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     if (!$consumido) {
                         $conn->rollback();
-                        $paso = 'token_invalido';
-                        $tokenMotivoInvalido = 'El enlace ya fue utilizado o acaba de caducar. Por favor solicita uno nuevo.';
+                        $limitesUsuario = obtenerEstadoLimitesReset($conn, $uid);
+                        if ($limitesUsuario['limite_24h_alcanzado']) {
+                            $paso = 'limite_alcanzado';
+                        } else {
+                            $paso = 'token_invalido';
+                            $tokenMotivoInvalido = 'El enlace ya fue utilizado o acaba de caducar. Por favor solicita uno nuevo.';
+                        }
                     } else {
-                        // Actualizar contraseña del usuario
                         $stmtUpd = $conn->prepare("UPDATE usuarios SET password = ? WHERE id = ?");
                         $stmtUpd->bind_param("si", $nuevaPasswordHash, $uid);
                         if (!$stmtUpd->execute()) {
@@ -420,7 +603,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             'rol' => $usuarioEncontrado['rol']
                         ], 'CONTRASENA_RESTABLECIDA', 'Contraseña actualizada mediante enlace seguro por correo (nivel: ' . $eval['nivel'] . ')');
 
-                        $paso = 'exito';
+                        // Patrón PRG: recargar muestra "Tu contraseña fue restablecida" limpiamente
+                        header("Location: recuperar.php?exito=1", true, 303);
+                        exit;
                     }
                 } catch (Throwable $e) {
                     try { $conn->rollback(); } catch (Throwable $ignore) {}
@@ -559,7 +744,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             padding: 12px 14px;
             border-radius: 10px;
             font-size: 13.5px;
-            line-height: 1.45;
+            line-height: 1.5;
             margin: 14px 0 6px;
             text-align: left;
         }
@@ -599,6 +784,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             font-weight: 700;
             color: #003366;
             word-break: break-all;
+        }
+        .quota-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            color: #334155;
+            padding: 5px 12px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+            margin-bottom: 12px;
         }
         .timer-pill {
             display: inline-flex;
@@ -784,6 +982,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php elseif ($paso === 'confirmar_envio' && $usuarioEncontrado): ?>
             <p class="subtitle">Verifica que el correo institucional vinculado sea el tuyo antes de continuar.</p>
 
+            <div class="quota-pill">
+                📊 Solicitudes usadas en 24 h: <?= (int)$limitesUsuario['intentos_24h'] ?> de <?= RESET_MAX_PER_24H ?>
+            </div>
+
             <div class="usuario-info">
                 <strong>👤 Usuario:</strong> <?= htmlspecialchars($usuarioEncontrado['nombres']) ?><br>
                 <strong>🪪 Cédula:</strong> <?= htmlspecialchars($usuarioEncontrado['cedula']) ?>
@@ -796,9 +998,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 📧 <?= htmlspecialchars($usuarioEncontrado['email']) ?>
             </div>
 
-            <div class="alert alert-warning" style="margin-top:6px;">
-                ⏱️ El enlace tendrá una caducidad de <strong>10 minutos</strong> y será de <strong>un solo uso</strong>.
-            </div>
+            <?php if ($limitesUsuario['en_cooldown']): ?>
+                <div class="alert alert-warning" style="margin-top:6px;">
+                    ⏳ Ya se generó un correo de recuperación recientemente.<br>
+                    Solo puedes solicitar otro enlace después de <strong>10 minutos</strong>.
+                </div>
+                <div class="timer-pill" id="cooldownPill" data-seconds="<?= (int)$limitesUsuario['segundos_cooldown'] ?>">
+                    ⏱️ Nuevo envío disponible en: <span id="cooldownText">--:--</span>
+                </div>
+            <?php else: ?>
+                <div class="alert alert-warning" style="margin-top:6px;">
+                    ⏱️ El enlace tendrá una caducidad de <strong>10 minutos</strong>, será de <strong>un solo uso</strong> y podrás generar máximo <strong>3 solicitudes en 24 horas</strong>.
+                </div>
+            <?php endif; ?>
 
             <?php if ($error !== ''): ?>
                 <div class="alert alert-error">❌ <?= htmlspecialchars($error) ?></div>
@@ -807,25 +1019,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <form method="POST">
                 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfTokenActual) ?>">
                 <input type="hidden" name="cedula" value="<?= htmlspecialchars($usuarioEncontrado['cedula']) ?>">
-                <button type="submit" name="enviar_enlace" class="btn-primary">Enviar enlace de recuperación</button>
+                <button type="submit" name="enviar_enlace" id="btnEnviarEnlace" class="btn-primary" <?= $limitesUsuario['en_cooldown'] ? 'disabled' : '' ?>>
+                    Enviar enlace de recuperación
+                </button>
             </form>
             <a href="recuperar.php" class="btn-secondary">Usar otra cédula</a>
 
         <?php elseif ($paso === 'correo_enviado' && $usuarioEncontrado): ?>
             <div class="status-icon icon-mail">✉️</div>
             <p style="font-size:16px; font-weight:700; color:#003366; margin:0 0 8px;">¡Enlace enviado con éxito!</p>
-            <p style="font-size:13.5px; color:#334155; margin:0 0 12px; line-height:1.55;">
+
+            <div class="quota-pill">
+                📊 Solicitud <?= (int)$limitesUsuario['intentos_24h'] ?> de <?= RESET_MAX_PER_24H ?> en 24 horas
+            </div>
+
+            <p style="font-size:13.5px; color:#334155; margin:0 0 10px; line-height:1.55;">
                 Se envió un enlace de recuperación al correo vinculado:
             </p>
             <div class="email-box">
-                📧 <?= htmlspecialchars($usuarioEncontrado['email']) ?>
+                📧 <?= htmlspecialchars($usuarioEncontrado['email_enviado'] ?? $usuarioEncontrado['email']) ?>
             </div>
-            <div class="alert alert-success">
+
+            <div class="timer-pill" id="sentTimerPill" data-seconds="<?= (int)$segundosRestantes ?>" data-limit-reached="<?= $limitesUsuario['limite_24h_alcanzado'] ? '1' : '0' ?>">
+                ⏱️ Vigencia del enlace: <span id="sentTimerText">--:--</span>
+            </div>
+
+            <div class="alert alert-success" style="margin-top:0;">
                 Revisa tu bandeja de entrada (y también <strong>Correo no deseado / Spam</strong>).<br>
-                El enlace caduca en <strong>10 minutos</strong> y se desactivará automáticamente en cuanto actualices tu contraseña.
+                El enlace caduca en <strong>10 minutos</strong> y se desactivará automáticamente al cambiar tu contraseña.
+                <?php if ($limitesUsuario['limite_24h_alcanzado']): ?>
+                    <br><strong>Nota:</strong> Este fue tu 3.er y último intento disponible en 24 horas.
+                <?php else: ?>
+                    <br>No podrás generar otro correo hasta que pasen los <strong>10 minutos</strong>.
+                <?php endif; ?>
             </div>
+
             <a href="index.php" class="btn-primary">Ir al inicio de sesión</a>
-            <a href="recuperar.php" class="btn-secondary">Solicitar otro enlace</a>
+            <?php if (!$limitesUsuario['limite_24h_alcanzado']): ?>
+                <a href="recuperar.php" id="btnReintentarDespues" class="btn-secondary" style="display:none;">Solicitar otro enlace</a>
+            <?php endif; ?>
+
+        <?php elseif ($paso === 'limite_alcanzado'): ?>
+            <div class="status-icon icon-error">🚫</div>
+            <p style="font-size:16px; font-weight:700; color:#b91c1c; margin:0 0 8px;">Límite de solicitudes alcanzado</p>
+            <div class="alert alert-error">
+                Has alcanzado el límite de generación de solicitudes de recuperación de contraseña (<strong>máximo <?= RESET_MAX_PER_24H ?> intentos en 24 horas</strong>).<br><br>
+                Inténtalo de nuevo dentro de <strong>24 horas</strong><?php if (!empty($limitesUsuario['segundos_desbloqueo_24h'])): ?> (disponible nuevamente en aprox. <strong><?= htmlspecialchars(formatearTiempoEspera24h($limitesUsuario['segundos_desbloqueo_24h'])) ?></strong>)<?php endif; ?>.
+            </div>
+            <a href="index.php" class="btn-primary">Volver al inicio de sesión</a>
 
         <?php elseif ($paso === 'token_invalido'): ?>
             <div class="status-icon icon-error">⏳</div>
@@ -895,14 +1136,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         <?php elseif ($paso === 'exito'): ?>
             <div class="status-icon icon-success">✅</div>
-            <p style="font-size:17px; font-weight:700; color:#065f46; margin:0 0 8px;">¡Contraseña actualizada!</p>
+            <p style="font-size:17px; font-weight:700; color:#065f46; margin:0 0 8px;">¡Tu contraseña fue restablecida!</p>
             <div class="alert alert-success">
                 Tu contraseña se actualizó correctamente y el enlace de recuperación ha sido desactivado de forma permanente. Ya puedes iniciar sesión con tu nueva clave.
             </div>
             <a href="index.php" class="btn-primary">Iniciar Sesión</a>
         <?php endif; ?>
 
-        <?php if ($paso !== 'exito'): ?>
+        <?php if ($paso !== 'exito' && $paso !== 'limite_alcanzado'): ?>
             <a href="index.php" class="back-link">← Volver al inicio de sesión</a>
         <?php endif; ?>
     </div>
@@ -921,6 +1162,58 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    // Temporizador de cooldown en paso confirmar_envio (10 min entre envíos)
+    (function() {
+        const pill = document.getElementById('cooldownPill');
+        const txt = document.getElementById('cooldownText');
+        const btn = document.getElementById('btnEnviarEnlace');
+        if (!pill || !txt) return;
+        let rem = parseInt(pill.getAttribute('data-seconds') || '0', 10);
+        function tick() {
+            if (rem <= 0) {
+                pill.style.background = '#ecfdf5';
+                pill.style.borderColor = '#a7f3d0';
+                pill.style.color = '#065f46';
+                pill.textContent = '✓ Ya puedes enviar un nuevo enlace';
+                if (btn) btn.disabled = false;
+                return;
+            }
+            const m = String(Math.floor(rem / 60)).padStart(2, '0');
+            const s = String(rem % 60).padStart(2, '0');
+            txt.textContent = m + ':' + s;
+            rem--;
+            setTimeout(tick, 1000);
+        }
+        tick();
+    })();
+
+    // Temporizador en pantalla de correo enviado (10 min)
+    (function() {
+        const pill = document.getElementById('sentTimerPill');
+        const txt = document.getElementById('sentTimerText');
+        const btnRetry = document.getElementById('btnReintentarDespues');
+        if (!pill || !txt) return;
+        let rem = parseInt(pill.getAttribute('data-seconds') || '0', 10);
+        const limitReached = pill.getAttribute('data-limit-reached') === '1';
+        function tick() {
+            if (rem <= 0) {
+                pill.classList.add('expired');
+                pill.textContent = limitReached
+                    ? '⛔ El enlace caducó y alcanzaste el límite de 3 solicitudes en 24 horas.'
+                    : '⏳ El enlace caducó. Ya puedes solicitar uno nuevo.';
+                if (btnRetry && !limitReached) btnRetry.style.display = 'inline-block';
+                return;
+            }
+            const m = String(Math.floor(rem / 60)).padStart(2, '0');
+            const s = String(rem % 60).padStart(2, '0');
+            txt.textContent = m + ':' + s;
+            rem--;
+            setTimeout(tick, 1000);
+        }
+        tick();
+    })();
+
+    // Formulario de nueva contraseña + temporizador + barra en tiempo real
     (function() {
         const passInput = document.getElementById('nueva_password');
         const confirmInput = document.getElementById('confirmar_password');
@@ -934,14 +1227,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         let enlaceExpirado = false;
 
-        // Temporizador de 10 minutos en tiempo real
         if (timerPill && timerText) {
             let remaining = parseInt(timerPill.getAttribute('data-seconds') || '0', 10);
             function renderTimer() {
                 if (remaining <= 0) {
                     enlaceExpirado = true;
                     timerPill.classList.add('expired');
-                    timerPill.innerHTML = '⛔ Este enlace ha caducado. <a href="recuperar.php" style="color:#b91c1c;text-decoration:underline;margin-left:4px;">Solicitar otro</a>';
+                    timerPill.innerHTML = '⛔ Este enlace ha caducado. <a href="recuperar.php" style="color:#b91c1c;text-decoration:underline;margin-left:4px;">Volver</a>';
                     if (btnActualizar) btnActualizar.disabled = true;
                     if (passInput) passInput.disabled = true;
                     if (confirmInput) confirmInput.disabled = true;
@@ -951,9 +1243,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 const secs = String(remaining % 60).padStart(2, '0');
                 timerText.textContent = mins + ':' + secs;
                 remaining--;
+                setTimeout(renderTimer, 1000);
             }
             renderTimer();
-            setInterval(renderTimer, 1000);
         }
 
         if (!passInput || !confirmInput || !btnActualizar) return;

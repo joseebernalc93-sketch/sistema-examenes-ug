@@ -1243,6 +1243,7 @@ CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
     created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
     used_at timestamptz,
+    completado boolean NOT NULL DEFAULT false,
     ip_solicitud text
 );
 
