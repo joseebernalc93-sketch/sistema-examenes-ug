@@ -1232,4 +1232,28 @@ SELECT setval(pg_get_serial_sequence('resultados_examen', 'id'), COALESCE((SELEC
 SELECT setval(pg_get_serial_sequence('semestres', 'id'), COALESCE((SELECT MAX(id) FROM semestres), 1));
 SELECT setval(pg_get_serial_sequence('usuarios', 'id'), COALESCE((SELECT MAX(id) FROM usuarios), 1));
 
+-- ============================================================================
+-- Tokens seguros de recuperación de contraseña (caducidad 10 min, un solo uso)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    usuario_id integer NOT NULL REFERENCES public.usuarios(id) ON DELETE CASCADE,
+    token_hash text NOT NULL UNIQUE,
+    email_enviado text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz,
+    ip_solicitud text
+);
+
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_usuario_created
+    ON public.password_reset_tokens (usuario_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_active_expires
+    ON public.password_reset_tokens (expires_at)
+    WHERE used_at IS NULL;
+
+ALTER TABLE public.password_reset_tokens ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.password_reset_tokens FROM anon, authenticated;
+
 COMMIT;
